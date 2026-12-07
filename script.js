@@ -9,12 +9,33 @@ const engine = new BABYLON.Engine(canvas, true);
 
 var scene = new BABYLON.Scene(engine);
 
-function makeBox(width,height,depth,colors){
-  var box = BABYLON.MeshBuilder.CreateBox("box", {height: height, width: width, depth: depth, faceColors: colors}, scene);	
-  box.enableEdgesRendering(); 
-  box.edgesWidth = 4.0;
-  box.edgesColor = new BABYLON.Color4(0, 0, 0, 1);
-  return(box)
+// Parts with the same colour share one material
+const materials = {};
+function materialFor(color4){
+  const key = color4.r + "," + color4.g + "," + color4.b;
+  if (!materials[key]){
+    materials[key] = new BABYLON.StandardMaterial("mat" + key, scene);
+    materials[key].diffuseColor = new BABYLON.Color3(color4.r, color4.g, color4.b);
+  }
+  return materials[key];
+}
+
+function makePart(shape,width,height,depth,color4){
+  var mesh;
+  if (shape == 0){ // Ball
+    mesh = BABYLON.MeshBuilder.CreateSphere("ball", {diameter: Math.min(width,height,depth)}, scene);
+  } else if (shape == 2){ // Cylinder: Roblox cylinders run along the part's X axis
+    mesh = BABYLON.MeshBuilder.CreateCylinder("cylinder", {height: width, diameter: Math.min(height,depth)}, scene);
+    mesh.rotation.z = Math.PI/2;
+    mesh.bakeCurrentTransformIntoVertices();
+  } else { // Block
+    mesh = BABYLON.MeshBuilder.CreateBox("box", {height: height, width: width, depth: depth}, scene);
+    mesh.enableEdgesRendering();
+    mesh.edgesWidth = 4.0;
+    mesh.edgesColor = new BABYLON.Color4(0, 0, 0, 1);
+  }
+  mesh.material = materialFor(color4);
+  return(mesh)
 }
 
 var camera = new BABYLON.FreeCamera("camera1", new BABYLON.Vector3(0, 5, -10), scene);
@@ -26,7 +47,7 @@ camera.keysRight = [68]; // D
 camera.speed = 10;
 camera.inertia = 0.1;
 camera.angularSensibility = 500;
-camera.maxZ = 100
+camera.maxZ = 10000
 camera.attachControl(canvas, true);
 
 var light = new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
@@ -68,38 +89,74 @@ function clamp(num,min,max){
   return(Math.max(Math.min(num,max),min))
 }
 
-fetch('robloshq.rbxlx').then(response => response.text()).then(function(data){
+// Which place to load: ?place=fencing, ?place=crossroads, defaults to robloshq
+const places = ["robloshq", "fencing", "crossroads"];
+const requestedPlace = new URLSearchParams(window.location.search).get("place");
+const place = places.includes(requestedPlace) ? requestedPlace : "robloshq";
+
+// Every class that is a physical part in the place files
+const partClasses = ["Part", "SpawnLocation", "Seat", "WedgePart", "TrussPart", "VehicleSeat", "SkateboardPlatform"];
+
+function findProperty(properties, tag, name){
+  return findin(properties.getElementsByTagName(tag), name)
+}
+
+function loadPart(v){
+  const properties = v.getElementsByTagName("Properties")[0]
+  const size = findProperty(properties, "Vector3", "size") || findProperty(properties, "Vector3", "Size")
+  const cf = findProperty(properties, "CoordinateFrame", "CFrame")
+  if (!size || !cf) return false
+
+  const transparencyProp = findProperty(properties, "float", "Transparency")
+  const transparency = transparencyProp ? Number(transparencyProp.childNodes[0].nodeValue) : 0
+  if (transparency >= 1) return false
+
+  const bc = findProperty(properties, "int", "BrickColor")
+  const color3 = properties.getElementsByTagName("Color3uint8")
+  const color = (bc && brickcolor[bc.childNodes[0].nodeValue]) || (color3.length && color3uint8(nodeValue(color3))) || brickcolor[194]
+  const color4 = new BABYLON.Color4(color[0]/255,color[1]/255,color[2]/255,1)
+
+  const shapeProp = findProperty(properties, "token", "shape") || findProperty(properties, "token", "Shape")
+  const shape = shapeProp ? Number(shapeProp.childNodes[0].nodeValue) : 1
+
+  const part = makePart(shape, nodeValue(size.getElementsByTagName("X")), nodeValue(size.getElementsByTagName("Y")), nodeValue(size.getElementsByTagName("Z")), color4)
+  part.visibility = 1 - transparency
+
+  // Roblox is right-handed and Babylon is left-handed, so mirror X:
+  // negate the X position and the rotation-matrix entries that mix X with Y or Z.
+  const r = (name) => nodeValue(cf.getElementsByTagName(name))
+  part.position = new BABYLON.Vector3(-r("X"), r("Y"), r("Z"))
+  const R00 = r("R00"), R01 = -r("R01"), R02 = -r("R02")
+  const R10 = -r("R10"), R11 = r("R11"), R12 = r("R12")
+  const R20 = -r("R20"), R21 = r("R21"), R22 = r("R22")
+  // Babylon matrices are row-major with each row the image of a local axis.
+  const m = BABYLON.Matrix.FromValues(
+    R00, R10, R20, 0,
+    R01, R11, R21, 0,
+    R02, R12, R22, 0,
+    0, 0, 0, 1)
+  part.rotationQuaternion = BABYLON.Quaternion.FromRotationMatrix(m)
+  return true
+}
+
+fetch(place + '.rbxlx').then(response => {
+  if (!response.ok) throw new Error("Could not load " + place + ".rbxlx: HTTP " + response.status)
+  return response.text()
+}).then(function(data){
   const xml = new window.DOMParser().parseFromString(data, "text/xml");
-  for (let i = 0, v; v = xml.getElementsByTagName("roblox")[0].getElementsByTagName("Item")[i]; i++) {
-    if (v.getAttribute("class") == "Part"){
-      const properties = v.getElementsByTagName("Properties")[0]
-      const size = findin(properties.getElementsByTagName("Vector3"),"size")
-      const bc = findin(properties.getElementsByTagName("int"),"BrickColor")
-      const cf = findin(properties.getElementsByTagName("CoordinateFrame"),"CFrame")
-      const color = bc && brickcolor[bc.childNodes[0].nodeValue] || color3uint8(nodeValue(properties.getElementsByTagName("Color3uint8")))
-      const color4 = new BABYLON.Color4(color[0]/255,color[1]/255,color[2]/255,1)
-      const box = makeBox(nodeValue(size.getElementsByTagName("X")),nodeValue(size.getElementsByTagName("Y")),nodeValue(size.getElementsByTagName("Z")),[color4,color4,color4,color4,color4,color4])
-      box.position = new BABYLON.Vector3(-nodeValue(cf.getElementsByTagName("X")),nodeValue(cf.getElementsByTagName("Y")),nodeValue(cf.getElementsByTagName("Z")))
-
-      const rotY = Math.asin( clamp( nodeValue(cf.getElementsByTagName("R02")), - 1, 1 ) );
-
-      if ( Math.abs( nodeValue(cf.getElementsByTagName("R02")) ) < 0.9999999 ) {
-
-        rotX = Math.atan2( - nodeValue(cf.getElementsByTagName("R12")), nodeValue(cf.getElementsByTagName("R22")));
-        rotZ = Math.atan2( - nodeValue(cf.getElementsByTagName("R01")), nodeValue(cf.getElementsByTagName("R00")));
-
-      } else {
-
-        rotX = Math.atan2( - nodeValue(cf.getElementsByTagName("R22")), nodeValue(cf.getElementsByTagName("R11")));
-        rotZ = 0;
-
-      }
-      console.log(rotX,rotY,rotZ)
-      box.rotation = new BABYLON.Vector3(rotX,rotY,rotZ)
+  const items = xml.getElementsByTagName("Item")
+  let loaded = 0, failed = 0
+  for (let i = 0; i < items.length; i++) {
+    const v = items[i]
+    if (!partClasses.includes(v.getAttribute("class"))) continue
+    try {
+      if (loadPart(v)) loaded++
+    } catch (error) {
+      failed++
+      console.error("Failed to load part", v.getAttribute("referent"), error)
     }
   }
+  console.log("Loaded " + loaded + " parts from " + place + ".rbxlx" + (failed ? " (" + failed + " failed)" : ""))
 }).catch((error) => {
   console.error(error);
 })
-
-// Make the camera further from the cube so we can see it better
